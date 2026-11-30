@@ -59,6 +59,27 @@ une minute à se réveiller (ouvre la page avant de t'installer) ; le trafic sor
 et un flux vidéo en consomme beaucoup (plusieurs Go par heure) ; Render peut suspendre un
 service gratuit au trafic très élevé.
 
+## Conversion du son et des formats (ffmpeg)
+
+Beaucoup de films ont un son AC-3 / E-AC-3 ou sont en mkv : le navigateur ne sait pas les lire
+(image sans son, ou rien du tout). Avec le `Dockerfile` fourni, le serveur embarque ffmpeg :
+
+- **Films et séries :** avant la lecture, le serveur regarde le fichier. Si le son ou le format
+  pose problème, il convertit **seulement le son** en AAC et refait le conteneur (mkv vers mp4).
+  L'image est recopiée telle quelle : très peu de calcul, donc compatible avec la machine gratuite.
+  L'avance et le retour fonctionnent (ils relancent la conversion à la bonne minute).
+- **TV en direct :** lecture directe d'abord. Si aucun son n'est détecté au bout de 6 secondes,
+  le lecteur bascule seul sur la conversion.
+- **Bouton « Réparer le son »** (sous la vidéo) : active ou coupe la conversion à la main.
+- **Limites :** une image en H.265 (HEVC) n'est pas convertie ; selon le navigateur elle peut ne
+  pas s'afficher. La machine gratuite ne gère qu'une conversion à la fois (`MAX_TRANSCODES`).
+
+Sans ffmpeg (mode Node simple), tout le reste fonctionne ; seul ce bouton disparaît.
+
+Passer un service Render existant au Docker : Render ne permet peut-être pas de changer le type
+d'un service déjà créé. Le plus sûr est de pousser les nouveaux fichiers sur GitHub, puis de
+créer un nouveau service avec **New + > Blueprint**, et de supprimer l'ancien.
+
 ## Sur la Tesla
 
 1. **À l'arrêt (Park)**, ouvre le navigateur et va sur ton adresse HTTPS, puis connecte-toi.

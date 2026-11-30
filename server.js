@@ -7,6 +7,7 @@ const path = require('path');
 const dns = require('dns').promises;
 const net = require('net');
 const crypto = require('crypto');
+const { spawn, spawnSync } = require('child_process');
 const { Readable } = require('stream');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -17,6 +18,9 @@ const ALLOW_PRIVATE = process.env.ALLOW_PRIVATE === '1';
 const UA = process.env.UPSTREAM_UA ||
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 const MAX_REDIRECTS = 5;
+const HAS_FFMPEG = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
+const MAX_TC = Number(process.env.MAX_TRANSCODES) || 2;   // conversions simultanées (machine gratuite = peu)
+let activeTc = 0;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -137,6 +141,69 @@ async function proxy(req, res, reqUrl) {
   stream.pipe(res);
 }
 
+// Suit les redirections nous-mêmes (en vérifiant chaque étape) avant de donner l'adresse finale à ffmpeg.
+async function resolveFinal(target) {
+  let current;
+  try { current = new URL(target); } catch { throw Object.assign(new Error('URL invalide'), { code: 400 }); }
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    await checkTarget(current);
+    const r = await fetch(current, { headers: { 'User-Agent': UA, Range: 'bytes=0-0' }, redirect: 'manual', signal: AbortSignal.timeout(15000) });
+    r.body && r.body.cancel().catch(() => {});
+    if (r.status >= 300 && r.status < 400 && r.headers.get('location')) { current = new URL(r.headers.get('location'), current); continue; }
+    return current.href;
+  }
+  throw Object.assign(new Error('Trop de redirections'), { code: 502 });
+}
+const FF_IN = ['-protocol_whitelist', 'http,https,tcp,tls,crypto', '-user_agent', UA];
+
+async function probe(req, res, u) {
+  if (!HAS_FFMPEG) return send(res, 501, 'ffmpeg absent');
+  try {
+    const final = await resolveFinal(u.searchParams.get('url'));
+    const p = spawn('ffprobe', ['-v', 'error', '-analyzeduration', '3000000', '-probesize', '3000000', ...FF_IN,
+      '-show_entries', 'format=duration,format_name:stream=codec_type,codec_name', '-of', 'json', final]);
+    let out = '';
+    const timer = setTimeout(() => p.kill('SIGKILL'), 15000);
+    p.stdout.on('data', d => { out += d; });
+    res.on('close', () => p.kill('SIGKILL'));
+    p.on('close', () => {
+      clearTimeout(timer);
+      try {
+        const j = JSON.parse(out), st = j.streams || [];
+        const v = (st.find(x => x.codec_type === 'video') || {}).codec_name || '';
+        const a = (st.find(x => x.codec_type === 'audio') || {}).codec_name || '';
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ v, a, container: (j.format || {}).format_name || '', duration: Number((j.format || {}).duration) || 0 }));
+      } catch { send(res, 502, 'Analyse impossible'); }
+    });
+  } catch (e) { send(res, e.code === 400 || e.code === 403 ? e.code : 502, 'Analyse : ' + e.message); }
+}
+
+// Conversion à la volée : l'image est recopiée telle quelle, seul le son est converti en AAC
+// (et le conteneur est refait pour le navigateur). Peu de calcul, donc compatible avec une petite machine.
+async function transcode(req, res, u) {
+  if (!HAS_FFMPEG) return send(res, 501, 'ffmpeg absent');
+  if (activeTc >= MAX_TC) return send(res, 503, 'Conversion occupée : réessaie dans un instant');
+  let final;
+  try { final = await resolveFinal(u.searchParams.get('url')); }
+  catch (e) { return send(res, e.code === 400 || e.code === 403 ? e.code : 502, 'Conversion : ' + e.message); }
+  const live = u.searchParams.get('mode') === 'live';
+  const ss = Math.max(0, Number(u.searchParams.get('ss')) || 0);
+  const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', ...FF_IN];
+  if (live) args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-analyzeduration', '2000000', '-probesize', '2000000');
+  if (ss > 0) args.push('-ss', String(ss));
+  args.push('-i', final, '-map', '0:v:0?', '-map', '0:a:0?', '-sn', '-dn', '-c:v', 'copy', '-c:a', 'aac', '-ac', '2', '-b:a', '192k');
+  if (live) args.push('-f', 'mpegts'); else args.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4');
+  args.push('pipe:1');
+  const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  activeTc++;
+  res.writeHead(200, { 'Content-Type': live ? 'video/mp2t' : 'video/mp4', 'Cache-Control': 'no-store' });
+  ff.stdout.pipe(res);
+  ff.stderr.on('data', d => console.log('[ffmpeg]', String(d).trim().slice(0, 200)));
+  res.on('close', () => ff.kill('SIGKILL'));
+  ff.on('close', () => { activeTc--; if (!res.writableEnded) res.end(); });
+}
+
 function serveStatic(req, res, pathname) {
   // Tous les fichiers sont dans le même dossier : seule la page d'accueil est publique.
   if (pathname !== '/' && pathname !== '/index.html') return send(res, 404, 'Introuvable');
@@ -148,7 +215,7 @@ function serveStatic(req, res, pathname) {
 }
 
 http.createServer((req, res) => {
-  if (req.url === '/healthz') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok'); }
+  if (req.url === '/healthz') { res.writeHead(200, { 'Content-Type': 'text/plain', 'X-Ffmpeg': HAS_FFMPEG ? '1' : '0' }); return res.end('ok'); }
   if (!authorized(req)) {
     res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Lecteur IPTV"' });
     return res.end('Authentification requise');
@@ -157,9 +224,11 @@ http.createServer((req, res) => {
   try { u = new URL(req.url, 'http://localhost'); } catch { return send(res, 400, 'Requête invalide'); }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Méthode non autorisée');
   if (u.pathname === '/api/proxy') return proxy(req, res, u).catch(() => send(res, 500, 'Erreur interne'));
+  if (u.pathname === '/api/probe') return probe(req, res, u).catch(() => send(res, 500, 'Erreur interne'));
+  if (u.pathname === '/api/transcode') return transcode(req, res, u).catch(() => send(res, 500, 'Erreur interne'));
   serveStatic(req, res, u.pathname);
 }).listen(PORT, HOST, () => {
-  console.log(`Lecteur IPTV prêt : http://localhost:${PORT}`);
+  console.log(`Lecteur IPTV prêt : http://localhost:${PORT} (conversion ffmpeg : ${HAS_FFMPEG ? 'oui' : 'non'})`);
   if (!AUTH_USER && !AUTH_PASS) {
     console.log('ATTENTION : aucun mot de passe (APP_USER / APP_PASS). Ne l\'expose pas sur Internet tel quel.');
   }
