@@ -1,0 +1,15 @@
+# Déploiement Render (offre gratuite) : New + > Blueprint > choisir le dépôt GitHub.
+services:
+  - type: web
+    name: lecteur-iptv
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      # Valeurs demandées dans le tableau de bord Render : elles ne passent pas par GitHub.
+      - key: APP_USER
+        sync: false
+      - key: APP_PASS
+        sync: false
