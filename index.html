@@ -172,6 +172,9 @@ let favs = store.get('iptv.fav', {});          // { playlistId: [channelKey, ...
 let activeId = store.get('iptv.active', null);
 let channels = [], movies = [], seriesList = [];
 let section = 'live', openSeries = null, openSeason = null, loaded = {vod: false, series: false};
+// Mode « bouquets » : certains fournisseurs refusent la liste complète et n'autorisent que bouquet par bouquet.
+let perCat = {vod: false, series: false}, catIdx = {vod: {}, series: {}}, catNames = {vod: {}, series: {}}, catDone = {vod: new Set(), series: new Set()};
+const resetCats = () => { perCat = {vod: false, series: false}; catIdx = {vod: {}, series: {}}; catNames = {vod: {}, series: {}}; catDone = {vod: new Set(), series: new Set()}; };
 let cats = [], epgMap = {}, current = null, shown = 300, editing = null, headerEpg = '';
 const items = () => section === 'live' ? channels : section === 'vod' ? movies : seriesList;
 const BATCH = 300;
@@ -216,10 +219,32 @@ function parseM3U(text){
 }
 
 const enc = encodeURIComponent;
-const xt = (pl, action, extra = '') => getJson(`${normServer(pl.server)}/player_api.php?username=${enc(pl.user)}&password=${enc(pl.pass)}&action=${action}${extra}`);
+const AUTH_MSG = 'Le serveur IPTV refuse la connexion (auth 0) : identifiants incorrects, abonnement expiré, trop d\'appareils connectés, ou accès refusé depuis cet hébergeur.';
+const authFail = j => j && !Array.isArray(j) && j.user_info && Number(j.user_info.auth) === 0;
+async function xt(pl, action, extra = ''){
+  const j = await getJson(`${normServer(pl.server)}/player_api.php?username=${enc(pl.user)}&password=${enc(pl.pass)}&action=${action}${extra}`);
+  if (authFail(j)) throw new Error(AUTH_MSG);
+  return j;
+}
+// Vérifie le compte avant de charger les listes et récupère l'état de l'abonnement.
+async function checkAccount(pl){
+  const j = await getJson(`${normServer(pl.server)}/player_api.php?username=${enc(pl.user)}&password=${enc(pl.pass)}`);
+  const u = j && j.user_info;
+  if (!u) throw new Error('Réponse inattendue du serveur : vérifie l\'adresse (avec le port) dans ⚙.');
+  if (Number(u.auth) === 0) throw new Error(AUTH_MSG);
+  if (u.status && !/^active$/i.test(u.status)) throw new Error('Compte IPTV : ' + u.status);
+  return u;
+}
+function accountLine(u){
+  if (!u) return '';
+  const exp = Number(u.exp_date) ? 'expire le ' + new Date(u.exp_date * 1000).toLocaleDateString() : '';
+  const cons = u.max_connections ? `connexions ${u.active_cons || 0}/${u.max_connections}` : '';
+  return [exp, cons].filter(Boolean).join(' · ');
+}
 const catMap = cs => { const m = {}; (Array.isArray(cs) ? cs : []).forEach(c => m[c.category_id] = c.category_name); return m; };
 
 async function loadXtream(pl){
+  pl._info = await checkAccount(pl);
   const [cs, ss] = await Promise.all([xt(pl, 'get_live_categories'), xt(pl, 'get_live_streams')]);
   if (!Array.isArray(ss)) throw new Error('Identifiants refusés ou compte expiré');
   const cm = catMap(cs), base = normServer(pl.server), ext = pl.fmt === 'm3u8' ? 'm3u8' : 'ts';
@@ -229,20 +254,19 @@ async function loadXtream(pl){
     url: `${base}/live/${enc(pl.user)}/${enc(pl.pass)}/${s.stream_id}.${ext}`
   }));
 }
-async function loadXtreamVod(pl){
-  const [cs, ss] = await Promise.all([xt(pl, 'get_vod_categories'), xt(pl, 'get_vod_streams')]);
-  if (!Array.isArray(ss)) return [];
-  const cm = catMap(cs), base = normServer(pl.server);
+async function fetchVod(pl, cm, catId){
+  const ss = await xt(pl, 'get_vod_streams', catId != null ? `&category_id=${catId}` : '');
+  if (!Array.isArray(ss)) throw new Error('Le serveur n\'a pas renvoyé de liste de films.');
+  const base = normServer(pl.server);
   return ss.map(s => ({
     id: 'v:' + s.stream_id, name: s.name, logo: s.stream_icon || '', cat: cm[s.category_id] || 'Sans catégorie',
     kind: 'vod', rating: s.rating && s.rating !== '0' ? String(s.rating) : '',
     url: `${base}/movie/${enc(pl.user)}/${enc(pl.pass)}/${s.stream_id}.${s.container_extension || 'mp4'}`
   }));
 }
-async function loadXtreamSeries(pl){
-  const [cs, ss] = await Promise.all([xt(pl, 'get_series_categories'), xt(pl, 'get_series')]);
-  if (!Array.isArray(ss)) return [];
-  const cm = catMap(cs);
+async function fetchSeries(pl, cm, catId){
+  const ss = await xt(pl, 'get_series', catId != null ? `&category_id=${catId}` : '');
+  if (!Array.isArray(ss)) throw new Error('Le serveur n\'a pas renvoyé de liste de séries.');
   return ss.map(s => ({
     id: 's:' + s.series_id, name: s.name, logo: s.cover || '', cat: cm[s.category_id] || 'Sans catégorie',
     kind: 'series', xtreamSeries: s.series_id, plot: s.plot || '', rating: s.rating && s.rating !== '0' ? String(s.rating) : ''
@@ -310,16 +334,41 @@ async function setSection(s){
   if (pl && pl.type === 'xtream' && s !== 'live' && !loaded[s]){
     loaded[s] = true; setStatus('Chargement…'); render();
     try {
-      if (s === 'vod') movies = await loadXtreamVod(pl); else seriesList = await loadXtreamSeries(pl);
-      setStatus((s === 'vod' ? movies : seriesList).length + ' éléments');
+      const cs = await xt(pl, s === 'vod' ? 'get_vod_categories' : 'get_series_categories');
+      catNames[s] = catMap(cs); catIdx[s] = {};
+      (Array.isArray(cs) ? cs : []).forEach(c => catIdx[s][c.category_name] = c.category_id);
+      let list = null;
+      try { list = s === 'vod' ? await fetchVod(pl, catNames[s]) : await fetchSeries(pl, catNames[s]); } catch { list = null; }
+      if (list && list.length){
+        if (s === 'vod') movies = list; else seriesList = list;
+        setStatus(list.length + ' éléments');
+      } else if (Object.keys(catIdx[s]).length){
+        perCat[s] = true;   // liste complète refusée ou vide : on charge bouquet par bouquet
+        setStatus('Choisis un bouquet dans la liste : il se charge à l\'ouverture.');
+      } else { setStatus('Aucun contenu disponible pour ce compte.', true); }
     } catch (e){ loaded[s] = false; setStatus('Erreur : ' + e.message, true); }
   }
-  updateTabs(); buildCats(); render();
+  updateTabs(); buildCats(); render(); loadCat();
+}
+async function loadCat(){
+  const sec = section;
+  if (sec === 'live' || !perCat[sec]) return;
+  const name = $('#catSel').value, id = catIdx[sec][name];
+  if (id == null || catDone[sec].has(name)) return;
+  const pl = activePl(); if (!pl) return;
+  catDone[sec].add(name); setStatus('Chargement du bouquet « ' + name + ' »…');
+  try {
+    const arr = sec === 'vod' ? await fetchVod(pl, catNames.vod, id) : await fetchSeries(pl, catNames.series, id);
+    arr.forEach(x => x.cat = name);
+    if (sec === 'vod') movies = movies.concat(arr); else seriesList = seriesList.concat(arr);
+    setStatus(arr.length + ' éléments dans « ' + name + ' »');
+  } catch (e){ catDone[sec].delete(name); setStatus('Erreur : ' + e.message, true); }
+  if (section === sec) { updateTabs(); render(); }
 }
 
 async function loadPlaylist(){
   const pl = activePl();
-  channels = []; movies = []; seriesList = []; loaded = {vod: false, series: false}; openSeries = null;
+  channels = []; movies = []; seriesList = []; loaded = {vod: false, series: false}; openSeries = null; resetCats();
   epgMap = {}; current = null; section = 'live'; updateTabs(); render();
   if (!pl){ setStatus('Aucune playlist. Ouvre ⚙ pour en ajouter une.'); return; }
   setStatus('Chargement de la playlist…');
@@ -331,7 +380,7 @@ async function loadPlaylist(){
     const first = channels.length ? 'live' : movies.length ? 'vod' : 'series';
     await setSection(first);
     if (pl.type === 'm3u') setStatus(`${channels.length} chaînes · ${movies.length} films · ${seriesList.length} séries`);
-    else setStatus(channels.length + ' chaînes en direct (films et séries : touche l\'onglet)');
+    else setStatus(channels.length + ' chaînes en direct' + (accountLine(pl._info) ? ' · ' + accountLine(pl._info) : '') + ' (films et séries : touche l\'onglet)');
     const last = store.get('iptv.last.' + pl.id, null);
     if (last){ const c = channels.find(x => x.id === last); if (c && section === 'live') select(c, false); }
   } catch (e){ setStatus('Erreur : ' + e.message, true); }
@@ -339,11 +388,13 @@ async function loadPlaylist(){
 
 /* ---------- affichage de la liste ---------- */
 function buildCats(){
-  const names = [...new Set(items().map(c => c.cat))].sort((a, b) => a.localeCompare(b));
-  cats = ['★ Favoris', 'Tout', ...names];
+  const pc = section !== 'live' && perCat[section];
+  const names = pc ? Object.keys(catIdx[section]).sort((a, b) => a.localeCompare(b))
+                   : [...new Set(items().map(c => c.cat))].sort((a, b) => a.localeCompare(b));
+  cats = pc ? ['★ Favoris', ...names] : ['★ Favoris', 'Tout', ...names];
   const sel = $('#catSel'); const prev = sel.value;
   sel.innerHTML = cats.map(c => `<option>${esc(c)}</option>`).join('');
-  sel.value = cats.includes(prev) ? prev : 'Tout';
+  sel.value = cats.includes(prev) ? prev : (pc ? (names[0] || '★ Favoris') : 'Tout');
 }
 function filtered(){
   const cat = $('#catSel').value, q = $('#q').value.trim().toLowerCase(), fs = favSet();
@@ -595,7 +646,7 @@ $('#plSel').onchange = e => { activeId = e.target.value; store.set('iptv.active'
 /* ---------- barre d'outils ---------- */
 document.querySelectorAll('#secTabs button').forEach(b => b.onclick = () => setSection(b.dataset.s));
 $('#q').oninput = () => { shown = BATCH; render(); };
-$('#catSel').onchange = () => { shown = BATCH; render(); };
+$('#catSel').onchange = () => { shown = BATCH; render(); loadCat(); };
 $('#reload').onclick = loadPlaylist;
 $('#loadEpg').onclick = loadXmltv;
 $('#chStar').onclick = () => { if (current) toggleFav(current.id); };
@@ -641,7 +692,7 @@ $('#diagClose').onclick = () => $('#diagDlg').close();
 $('#openFile').onclick = () => $('#file').click();
 $('#file').onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
-  ingestM3U(parseM3U(await f.text())); epgMap = {}; current = null; loaded = {vod: true, series: true};
+  ingestM3U(parseM3U(await f.text())); epgMap = {}; current = null; loaded = {vod: true, series: true}; resetCats();
   if (!channels.length && !movies.length && !seriesList.length){ setStatus('Fichier sans contenu valide.', true); return; }
   activeId = '__file__';
   await setSection(channels.length ? 'live' : movies.length ? 'vod' : 'series');
