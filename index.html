@@ -40,6 +40,7 @@
   .field::placeholder{color:var(--muted)}
   select.field{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 20px) 23px,calc(100% - 15px) 23px;background-size:5px 5px;background-repeat:no-repeat;padding-right:36px;font-weight:600}
   select.field option{background:var(--asphalt2)}
+  .srow{display:grid;grid-template-columns:1fr 156px;gap:10px}
   .chips{display:flex;gap:8px;overflow-x:auto;padding:4px 14px 8px;scroll-snap-type:x proximity;scrollbar-width:none}
   .chips::-webkit-scrollbar{display:none}
   .chip{flex:none;scroll-snap-align:start;background:var(--asphalt2);border:1px solid var(--line);border-radius:999px;padding:0 18px;height:46px;font-weight:600;white-space:nowrap}
@@ -177,7 +178,15 @@
 
   <section class="browse">
     <div class="bhead">
-      <input class="field" type="search" id="q" placeholder="Rechercher" aria-label="Rechercher">
+      <div class="srow">
+        <input class="field" type="search" id="q" placeholder="Rechercher" aria-label="Rechercher">
+        <select class="field" id="sortSel" aria-label="Trier">
+          <option value="def">Ordre normal</option>
+          <option value="az">A à Z</option>
+          <option value="za">Z à A</option>
+          <option value="new">Nouveautés</option>
+        </select>
+      </div>
       <select class="field" id="plSel" aria-label="Playlist"></select>
     </div>
     <div class="chips" id="chipsTop" aria-label="Catégories"></div>
@@ -411,15 +420,15 @@ async function fetchSection(pl, sec, catId){
   const base = normServer(pl.server), cm = catNames[sec];
   const cat = s => cm[s.category_id] || 'Sans catégorie';
   if (sec === 'live') return ss.map(s => ({
-    id: String(s.stream_id), name: s.name, logo: s.stream_icon || '', cat: cat(s), epgId: s.epg_channel_id || '', xtreamId: s.stream_id, kind: 'live',
+    id: String(s.stream_id), name: s.name, logo: s.stream_icon || '', cat: cat(s), epgId: s.epg_channel_id || '', xtreamId: s.stream_id, kind: 'live', added: +s.added || 0,
     url: `${base}/live/${enc(pl.user)}/${enc(pl.pass)}/${s.stream_id}.${pl.fmt === 'm3u8' ? 'm3u8' : 'ts'}`
   }));
   if (sec === 'vod') return ss.map(s => ({
-    id: 'v:' + s.stream_id, name: s.name, logo: s.stream_icon || '', cat: cat(s), kind: 'vod', rating: rate(s.rating),
+    id: 'v:' + s.stream_id, name: s.name, logo: s.stream_icon || '', cat: cat(s), kind: 'vod', rating: rate(s.rating), added: +s.added || 0,
     url: `${base}/movie/${enc(pl.user)}/${enc(pl.pass)}/${s.stream_id}.${s.container_extension || 'mp4'}`
   }));
   return ss.map(s => ({
-    id: 's:' + s.series_id, name: s.name, logo: s.cover || '', cat: cat(s), kind: 'series', xtreamSeries: s.series_id, plot: s.plot || '', rating: rate(s.rating)
+    id: 's:' + s.series_id, name: s.name, logo: s.cover || '', cat: cat(s), kind: 'series', xtreamSeries: s.series_id, plot: s.plot || '', rating: rate(s.rating), added: +s.last_modified || +s.added || 0
   }));
 }
 // Charge une section : liste complète si le serveur l'accepte, sinon bouquet par bouquet.
@@ -580,10 +589,22 @@ function autoLoadSelection(){
 }
 
 /* ================= liste ================= */
+const sortKey = n => (n || '').replace(/^[^\p{L}\p{N}]+/u, '');
+const collator = new Intl.Collator('fr', { sensitivity: 'base', numeric: true });
 function filtered(){
   const q = $('#q').value.trim().toLowerCase(), fs = favSet(), raws = selectedRaws();
   const rs = raws ? new Set(raws) : null;
-  return items().filter(c => (!favOnly || fs.has(c.id)) && (favOnly || !rs || rs.has(c.cat)) && (!q || c.name.toLowerCase().includes(q)));
+  const all = items();
+  // « Nouveautés » n'existe que si le fournisseur donne une date d'ajout.
+  const hasDates = all.some(c => c.added);
+  const optNew = $('#sortSel').querySelector('option[value=new]');
+  if (all.length) { optNew.disabled = !hasDates; optNew.textContent = hasDates ? 'Nouveautés' : 'Nouveautés (indisponible)'; }
+  const out = all.filter(c => (!favOnly || fs.has(c.id)) && (favOnly || !rs || rs.has(c.cat)) && (!q || c.name.toLowerCase().includes(q)));
+  const mode = $('#sortSel').value;
+  if (mode === 'az') out.sort((a, b) => collator.compare(sortKey(a.name), sortKey(b.name)));
+  else if (mode === 'za') out.sort((a, b) => collator.compare(sortKey(b.name), sortKey(a.name)));
+  else if (mode === 'new' && hasDates) out.sort((a, b) => (b.added || 0) - (a.added || 0));
+  return out;
 }
 function subLabel(c){
   if (c.kind === 'live') return nowTitle(c) || catLabel(c.cat);
@@ -1008,6 +1029,8 @@ $('#diagClose').onclick = () => $('#diagDlg').close();
 document.querySelectorAll('.rbtn[data-s]').forEach(b => b.onclick = () => setSection(b.dataset.s));
 $('#favTab').onclick = () => { favOnly = !favOnly; openSeries = null; shown = BATCH; drawRail(); render(); };
 $('#q').oninput = () => { shown = BATCH; render(); };
+$('#sortSel').value = store.get('iptv.sort', 'def');
+$('#sortSel').onchange = () => { store.set('iptv.sort', $('#sortSel').value); shown = BATCH; render(); };
 $('#chStar').onclick = () => { if (current) toggleFav(current.id); };
 setInterval(() => { if (current) updateInfo(); }, 30000);
 // Pendant l'utilisation seulement : un signal toutes les 4 minutes évite que l'hébergeur gratuit endorme le serveur en pleine lecture.
