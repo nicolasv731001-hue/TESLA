@@ -61,19 +61,20 @@ service gratuit au trafic très élevé.
 
 ## Sur la Tesla
 
-1. **À l'arrêt (Park)**, ouvre le navigateur et va sur ton adresse HTTPS, connecte-toi.
-2. Touche **Plein écran Tesla** : tu passes par la page de redirection de YouTube
-   (« Go to site » / « Aller sur le site »), puis le lecteur s'ouvre sans barre d'adresse.
-   C'est un contournement non officiel ; il peut cesser de marcher après une mise à jour.
-3. Le bouton **Plein écran** classique essaie le plein écran du navigateur, et à défaut occupe
-   toute la fenêtre (✕ pour quitter).
-4. Si une chaîne ne démarre pas, touche **Diagnostic** : tu vois les codecs pris en charge.
-   Avec Xtream, le lecteur retente tout seul dans l'autre format (TS ↔ HLS).
+1. **À l'arrêt (Park)**, ouvre le navigateur et va sur ton adresse HTTPS, puis connecte-toi.
+2. Touche le bouton **plein écran** du lecteur : la vidéo passe en grand, avec ses commandes
+   (lecture, -10 s, +10 s, barre de progression, volume). Si le navigateur refuse le plein
+   écran, la vidéo occupe toute la fenêtre (✕ pour quitter).
+3. **AD** dans la barre d'adresse : c'est le bloqueur de publicités intégré au navigateur de
+   la Tesla (mise à jour 2026.32). Si le lecteur se comporte bizarrement, désactive-le.
+4. Si un contenu ne démarre pas : **Réglages > Diagnostic** montre les codecs que le
+   navigateur sait lire. Avec un compte Xtream, le lecteur retente tout seul dans l'autre
+   format (TS ou HLS).
 5. Après une mise à jour de la voiture, si la page paraît ancienne :
-   Contrôles → Service → Effacer les données du navigateur.
+   Contrôles > Service > Effacer les données du navigateur.
 
-La vidéo ne fonctionne qu'à l'arrêt : Tesla bloque la lecture en roulant, et ce lecteur ne
-cherche pas à contourner cette règle de sécurité.
+La vidéo ne s'affiche qu'à l'arrêt : en roulant, Tesla coupe l'image et le son continue.
+C'est une règle de sécurité du véhicule, que ce lecteur ne cherche pas à contourner.
 
 ## Utilisation
 
