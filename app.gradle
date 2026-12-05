@@ -1,0 +1,6 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'fr.proto.ecran'
+    compileSdk 34
+    defaultConfig { applicationId 'fr.proto.ecran'; minSdk 26; targetSdk 34; versionCode 3; versionName '0.3' }
+}
